@@ -1,14 +1,17 @@
 name: Auto sync
 
 on:
-  schedule:
-    # Segunda a sexta
-    - cron: '30 21,22 * * 1-5'
-      timezone: 'America/Sao_Paulo'
+  workflow_dispatch:
 
-    # Domingo
-    - cron: '30 11,12 * * 0'
-      timezone: 'America/Sao_Paulo'
+  # Execução automática temporariamente desativada
+  # schedule:
+  #   # Segunda a sexta
+  #   - cron: '30 21,22 * * 1-5'
+  #     timezone: 'America/Sao_Paulo'
+  #
+  #   # Domingo
+  #   - cron: '30 11,12 * * 0'
+  #     timezone: 'America/Sao_Paulo'
 
 jobs:
   import:
