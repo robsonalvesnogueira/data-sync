@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { writeSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -17,6 +18,9 @@ const sources = {
 };
 
 const OUT = "./files";
+const SYNC_TIMEOUT_MS = 10 * 60_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+const PROGRESS_INTERVAL_MS = 30_000;
 
 const hdr = {
   Accept: "application/json",
@@ -87,41 +91,81 @@ async function getState(dir) {
   };
 }
 
-for (const kind of kinds) {
+const started = performance.now();
+let activity = "checking configuration";
+let activityStarted = started;
+
+function setActivity(label) {
+  activity = label;
+  activityStarted = performance.now();
+}
+
+function elapsed(since) {
+  return `${Math.round(performance.now() - since)}ms`;
+}
+
+function errorCode(error) {
+  // Exception messages can contain source URLs or parts of the response.
+  const code = error.cause?.code ?? error.code;
+  return typeof code === "string" ? code : error.name;
+}
+
+async function syncKind(kind) {
+  const kindStarted = performance.now();
   const dir = path.join(OUT, kind);
 
+  setActivity(`[${kind}] preparing output directory`);
   await fs.mkdir(dir, {
     recursive: true,
   });
 
+  setActivity(`[${kind}] reading local state`);
   const state = await getState(dir);
-
   let idx = state.next;
+  let saved = 0;
+  let skipped = 0;
+  let retries = 0;
+  console.log(`[${kind}] starting at index ${idx} (${state.hasZero ? "individual files" : "0.jsonl"})`);
 
   while (true) {
+    const attemptStarted = performance.now();
     try {
+      setActivity(`[${kind}] index ${idx} waiting for HTTP response`);
       const endpoint = `${sources[kind]}/${idx}`;
 
       const res = await fetch(endpoint, {
         headers: hdr,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
 
       if (!res.ok) {
+        setActivity(`[${kind}] index ${idx} closing HTTP ${res.status} response`);
+        await res.body?.cancel().catch(() => {});
+
         if (res.status === 500) {
+          console.log(
+            `[${kind}] HTTP 500 at index ${idx}, end of source. Saved ${saved}, skipped ${skipped}, retries ${retries} (${elapsed(kindStarted)})`,
+          );
           break;
         }
 
+        console.warn(`[${kind}] index ${idx} skipped after HTTP ${res.status} (${elapsed(attemptStarted)})`);
+        skipped++;
         idx++;
 
+        setActivity(`[${kind}] waiting 1500ms before index ${idx}`);
         await pause(1500);
 
         continue;
       }
 
+      setActivity(`[${kind}] index ${idx} reading and parsing response`);
       const payload = await res.json();
 
+      setActivity(`[${kind}] index ${idx} compacting record`);
       const mapped = compact(payload);
 
+      setActivity(`[${kind}] index ${idx} writing JSONL`);
       if (!state.hasZero) {
         const zeroFile = path.join(dir, "0.jsonl");
 
@@ -132,17 +176,42 @@ for (const kind of kinds) {
         await fs.writeFile(file, JSON.stringify(mapped), "utf8");
       }
 
-      console.log(`[${kind}] saved ${idx}`);
-
+      console.log(`[${kind}] saved ${idx} (HTTP ${res.status}, ${elapsed(attemptStarted)})`);
+      saved++;
       idx++;
 
+      setActivity(`[${kind}] waiting 250ms before index ${idx}`);
       await pause(250);
-    } catch (e) {
-      console.error(`[${kind}] fail`);
-
+    } catch (error) {
+      console.error(`${activity} failed (${errorCode(error)}, ${elapsed(attemptStarted)}), retrying in 2000ms`);
+      retries++;
+      setActivity(`[${kind}] waiting 2000ms to retry index ${idx}`);
       await pause(2000);
     }
   }
 }
 
-console.log("done");
+const deadline = setTimeout(() => {
+  // Flush the last diagnostic before terminating even if a request is still open.
+  writeSync(2, `[sync] timeout after ${elapsed(started)} while ${activity} (step elapsed ${elapsed(activityStarted)})\n`);
+  process.exit(1);
+}, SYNC_TIMEOUT_MS);
+const progress = setInterval(() => {
+  console.log(`[sync] ${activity} (step elapsed ${elapsed(activityStarted)}, total ${elapsed(started)})`);
+}, PROGRESS_INTERVAL_MS);
+
+try {
+  const missing = kinds.filter((kind) => !sources[kind]?.trim());
+  if (missing.length) {
+    throw new Error(`Missing source variables: ${missing.map((kind) => `${kind.toUpperCase()}_URL`).join(", ")}`);
+  }
+
+  console.log(`[sync] starting ${kinds.length} sources (sync timeout ${SYNC_TIMEOUT_MS / 1000}s, request timeout ${REQUEST_TIMEOUT_MS / 1000}s)`);
+  for (const kind of kinds) {
+    await syncKind(kind);
+  }
+  console.log(`[sync] done (${elapsed(started)})`);
+} finally {
+  clearInterval(progress);
+  clearTimeout(deadline);
+}
