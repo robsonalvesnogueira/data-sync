@@ -110,6 +110,8 @@ function errorCode(error) {
   return typeof code === "string" ? code : error.name;
 }
 
+class SourceAccessError extends Error {}
+
 async function syncKind(kind) {
   const kindStarted = performance.now();
   const dir = path.join(OUT, kind);
@@ -141,6 +143,13 @@ async function syncKind(kind) {
       if (!res.ok) {
         setActivity(`[${kind}] index ${idx} closing HTTP ${res.status} response`);
         await res.body?.cancel().catch(() => {});
+
+        if (res.status === 401 || res.status === 403) {
+          const variable = `${kind.toUpperCase()}_URL`;
+          throw new SourceAccessError(
+            `[${kind}] access denied at index ${idx} (HTTP ${res.status}, ${elapsed(attemptStarted)}). Check ${variable} and whether the source allows access from the runner.`,
+          );
+        }
 
         if (res.status === 500) {
           console.log(
@@ -183,6 +192,10 @@ async function syncKind(kind) {
       setActivity(`[${kind}] waiting 250ms before index ${idx}`);
       await pause(250);
     } catch (error) {
+      if (error instanceof SourceAccessError) {
+        throw error;
+      }
+
       console.error(`${activity} failed (${errorCode(error)}, ${elapsed(attemptStarted)}), retrying in 2000ms`);
       retries++;
       setActivity(`[${kind}] waiting 2000ms to retry index ${idx}`);
@@ -211,6 +224,12 @@ try {
     await syncKind(kind);
   }
   console.log(`[sync] done (${elapsed(started)})`);
+} catch (error) {
+  if (!(error instanceof SourceAccessError)) {
+    throw error;
+  }
+  console.error(error.message);
+  process.exitCode = 1;
 } finally {
   clearInterval(progress);
   clearTimeout(deadline);
